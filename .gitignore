@@ -1,0 +1,3 @@
+# Build output (the installer goes to GitHub Releases instead)
+build/
+dist/

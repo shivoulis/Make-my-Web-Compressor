@@ -1,0 +1,94 @@
+# Builds the installer from this repository and publishes it as a GitHub release.
+# Push a tag like v1.1.0 to release; "Run workflow" builds without publishing (for testing).
+#
+# Code signing (SignPath Foundation): once the project is approved, add
+#   - repository secret   SIGNPATH_API_TOKEN
+#   - repository variable SIGNPATH_ORGANIZATION_ID
+#   - optional variables  SIGNPATH_PROJECT_SLUG / SIGNPATH_POLICY_SLUG (defaults below)
+# and the installer is signed before it is published. Without them, releases are unsigned.
+
+name: Build and release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish a release for the version in src/Program.cs (creates the tag)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      FFMPEG_VERSION: '9.0.2'
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Get FFmpeg (gyan.dev full build)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/GyanD/codexffmpeg/releases/download/$env:FFMPEG_VERSION/ffmpeg-$env:FFMPEG_VERSION-full_build.zip"
+          Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP\ffmpeg.zip"
+          Expand-Archive "$env:RUNNER_TEMP\ffmpeg.zip" -DestinationPath "$env:RUNNER_TEMP\ffmpeg"
+          $bin = (Get-ChildItem "$env:RUNNER_TEMP\ffmpeg" -Recurse -Filter ffmpeg.exe | Select-Object -First 1).DirectoryName
+          Add-Content $env:GITHUB_PATH $bin
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+
+      - name: Build app and installer
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
+
+      - name: Upload unsigned installer
+        id: upload
+        uses: actions/upload-artifact@v5
+        with:
+          name: installer
+          path: dist/MakeMyWebCompressor-Setup-*.exe
+          if-no-files-found: error
+
+      - name: Sign with SignPath
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'Make-my-Web-Compressor' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dir = if (Test-Path signed) { 'signed' } else { 'dist' }
+          $installer = Get-ChildItem $dir -Filter 'MakeMyWebCompressor-Setup-*.exe' | Select-Object -First 1
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+          } else {
+            # Manual run with "publish": the tag is made from the version in Program.cs, on this commit.
+            $tag = 'v' + [regex]::Match((Get-Content src/Program.cs -Raw), 'AssemblyVersion\("(\d+\.\d+\.\d+)').Groups[1].Value
+            gh release view $tag *> $null
+            if ($LASTEXITCODE -eq 0) { throw "Release $tag already exists. Bump the version in src/Program.cs first." }
+            $global:LASTEXITCODE = 0
+          }
+          $version = $tag.TrimStart('v')
+          $notes = "release-notes/$tag.md"
+          if (Test-Path $notes) {
+            gh release create $tag $installer.FullName --target $env:GITHUB_SHA --title "Make my Web Compressor $version" --notes-file $notes
+          } else {
+            gh release create $tag $installer.FullName --target $env:GITHUB_SHA --title "Make my Web Compressor $version" --generate-notes
+          }
